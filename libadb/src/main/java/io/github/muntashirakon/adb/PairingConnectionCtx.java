@@ -150,14 +150,12 @@ public final class PairingConnectionCtx implements Closeable {
                     mServerSocket = null;
                 }
             }
-            // TODO: Write automated test scripts after removing Conscrypt dependency.
-        } else { // role == Role.Client
+        } else {
             socket = new Socket(mHost, mPort);
         }
         mSocket = socket;
         socket.setTcpNoDelay(true);
 
-        // We use custom SSLContext to allow any SSL certificates
         SSLSocket sslSocket = (SSLSocket) sslContext.getSocketFactory().createSocket(socket, mHost, mPort, true);
         mTlsSocket = sslSocket;
         sslSocket.startHandshake();
@@ -166,8 +164,6 @@ public final class PairingConnectionCtx implements Closeable {
         mInputStream = new DataInputStream(sslSocket.getInputStream());
         mOutputStream = new DataOutputStream(sslSocket.getOutputStream());
 
-        // To ensure the connection is not stolen while we do the PAKE, append the exported key material from the
-        // tls connection to the password.
         byte[] keyMaterial = exportKeyingMaterial(sslSocket, EXPORT_KEY_SIZE);
         byte[] passwordBytes = new byte[mPswd.length + keyMaterial.length];
         System.arraycopy(mPswd, 0, passwordBytes, 0, mPswd.length);
@@ -180,33 +176,45 @@ public final class PairingConnectionCtx implements Closeable {
         mPairingAuthCtx = pairingAuthCtx;
     }
 
-    @SuppressLint("PrivateApi") // Conscrypt is a stable private API
+    /**
+     * FIXED for Android 12+ (API 31+):
+     * The hidden com.android.org.conscrypt.Conscrypt.exportKeyingMaterial method was removed.
+     * Use the public android.net.ssl.SSLSockets.exportKeyingMaterial on Android 10+ instead.
+     * Keep the old reflection fallback only for custom Conscrypt or Android < 10.
+     */
+    @SuppressLint("PrivateApi")
     private byte[] exportKeyingMaterial(SSLSocket sslSocket, int length) throws SSLException {
-        // Conscrypt#exportKeyingMaterial(SSLSocket socket, String label, byte[] context, int length): byte[]
-        //          throws SSLException
-        try {
-            Class<?> conscryptClass;
-            SSLContext sslContext = mSslContext;
-            if (sslContext == null) {
-                throw new SSLException("Pairing context is closed.");
-            }
-            if (SslUtils.isCustomConscrypt(sslContext)) {
-                conscryptClass = Class.forName("org.conscrypt.Conscrypt");
-            } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-                // Although support for conscrypt has been added in Android 5.0 (Lollipop),
-                // TLS1.3 isn't supported until Android 9 (Pie).
-                throw new SSLException("TLSv1.3 isn't supported on your platform. Use custom Conscrypt library instead.");
-            } else {
-                conscryptClass = Class.forName("com.android.org.conscrypt.Conscrypt");
-            }
-            Method exportKeyingMaterial = conscryptClass.getMethod("exportKeyingMaterial", SSLSocket.class,
-                    String.class, byte[].class, int.class);
-            return (byte[]) exportKeyingMaterial.invoke(null, sslSocket, EXPORTED_KEY_LABEL, null, length);
-        } catch (SSLException e) {
-            throw e;
-        } catch (Throwable th) {
-            throw new SSLException(th);
+        SSLContext sslContext = mSslContext;
+        if (sslContext == null) {
+            throw new SSLException("Pairing context is closed.");
         }
+
+        // Custom Conscrypt (org.conscrypt) path — used only when custom provider is installed
+        if (SslUtils.isCustomConscrypt(sslContext)) {
+            try {
+                Class<?> conscryptClass = Class.forName("org.conscrypt.Conscrypt");
+                Method exportKeyingMaterial = conscryptClass.getMethod(
+                        "exportKeyingMaterial",
+                        SSLSocket.class, String.class, byte[].class, int.class);
+                return (byte[]) exportKeyingMaterial.invoke(
+                        null, sslSocket, EXPORTED_KEY_LABEL, null, length);
+            } catch (Throwable th) {
+                throw new SSLException(th);
+            }
+        }
+
+        // Platform TLS 1.3 path: Android 10 (API 29)+ has the public API
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                return android.net.ssl.SSLSockets.exportKeyingMaterial(
+                        sslSocket, EXPORTED_KEY_LABEL, null, length);
+            } catch (Throwable th) {
+                throw new SSLException(th);
+            }
+        }
+
+        // Android < 10 without custom Conscrypt — TLS 1.3 unsupported
+        throw new SSLException("TLSv1.3 isn't supported on your platform. Use custom Conscrypt library instead.");
     }
 
     private void writeHeader(@NonNull PairingPacketHeader header, @NonNull byte[] payload) throws IOException {
@@ -243,14 +251,11 @@ public final class PairingConnectionCtx implements Closeable {
         byte[] msg = mPairingAuthCtx.getMsg();
 
         PairingPacketHeader ourHeader = createHeader(PairingPacketHeader.SPAKE2_MSG, msg.length);
-        // Write our SPAKE2 msg
         writeHeader(ourHeader, msg);
 
-        // Read the peer's SPAKE2 msg header
         PairingPacketHeader theirHeader = readHeader();
         if (theirHeader == null || !checkHeaderType(PairingPacketHeader.SPAKE2_MSG, theirHeader.type)) return false;
 
-        // Read the SPAKE2 msg payload and initialize the cipher for encrypting the PeerInfo and certificate.
         byte[] theirMsg = new byte[theirHeader.payloadSize];
         mInputStream.readFully(theirMsg);
 
@@ -264,7 +269,6 @@ public final class PairingConnectionCtx implements Closeable {
     }
 
     private boolean doExchangePeerInfo() throws IOException {
-        // Encrypt PeerInfo
         ByteBuffer buffer = ByteBuffer.allocate(PeerInfo.MAX_PEER_INFO_SIZE).order(ByteOrder.BIG_ENDIAN);
         mPeerInfo.writeTo(buffer);
         byte[] outBuffer = mPairingAuthCtx.encrypt(buffer.array());
@@ -273,27 +277,21 @@ public final class PairingConnectionCtx implements Closeable {
             return false;
         }
 
-        // Write out the packet header
         PairingPacketHeader ourHeader = createHeader(PairingPacketHeader.PEER_INFO, outBuffer.length);
-        // Write out the encrypted payload
         writeHeader(ourHeader, outBuffer);
 
-        // Read in the peer's packet header
         PairingPacketHeader theirHeader = readHeader();
         if (theirHeader == null || !checkHeaderType(PairingPacketHeader.PEER_INFO, theirHeader.type)) return false;
 
-        // Read in the encrypted peer certificate
         byte[] theirMsg = new byte[theirHeader.payloadSize];
         mInputStream.readFully(theirMsg);
 
-        // Try to decrypt the certificate
         byte[] decryptedMsg = mPairingAuthCtx.decrypt(theirMsg);
         if (decryptedMsg == null) {
             Log.e(TAG, "Unsupported payload while decrypting peer info.");
             return false;
         }
 
-        // The decrypted message should contain the PeerInfo.
         if (decryptedMsg.length != PeerInfo.MAX_PEER_INFO_SIZE) {
             Log.e(TAG, "Got size=" + decryptedMsg.length + " PeerInfo.size=" + PeerInfo.MAX_PEER_INFO_SIZE);
             return false;
@@ -304,10 +302,6 @@ public final class PairingConnectionCtx implements Closeable {
         return true;
     }
 
-    /**
-     * Closes pairing resources and releases its references to the supplied key. The caller or manager remains the
-     * owner of that key.
-     */
     @Override
     public void close() {
         Arrays.fill(mPswd, (byte) 0);
